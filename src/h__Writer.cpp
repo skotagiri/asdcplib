@@ -369,7 +369,12 @@ ASDCP::h__ASDCPWriter::WriteASDCPFooter()
   if ( ASDCP_SUCCESS(result) )
     result = m_HeaderPart.WriteToFile(m_File, m_HeaderSize);
 
-  m_File.Close();
+  // Close() flushes buffered writes; report a failed final flush
+  Result_t close_result = m_File.Close();
+
+  if ( ASDCP_SUCCESS(result) )
+    result = close_result;
+
   return result;
 }
 

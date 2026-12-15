@@ -296,7 +296,12 @@ namespace AS_02
 	      }
 	  }
 	
-	this->m_File.Close();
+	// Close() flushes buffered writes; report a failed final flush
+	Result_t close_result = this->m_File.Close();
+
+	if ( KM_SUCCESS(result) )
+	  result = close_result;
+
 	return result;
       }
     };

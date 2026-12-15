@@ -358,6 +358,26 @@ namespace Kumu
     protected:
       std::string m_Filename;
       FileHandle  m_Handle;
+
+#ifndef KM_WIN32
+      // Buffered POSIX I/O. Regular files get a read-ahead / write-behind buffer so that
+      // tiny reads and writes (e.g. one 6-byte audio sample per edit unit at -r 48000/1)
+      // do not each cost a syscall. m_BufSize == 0 means unbuffered (non-regular file or
+      // disabled via KM_FILEIO_BUFSIZE=0). The buffers are lazily allocated.
+      mutable ui32_t  m_BufSize;
+      mutable byte_t* m_RBuf;
+      mutable ui32_t  m_RPos;   // next unread byte in m_RBuf
+      mutable ui32_t  m_RLen;   // valid bytes in m_RBuf
+      mutable byte_t* m_WBuf;
+      mutable ui32_t  m_WLen;   // pending bytes in m_WBuf
+      mutable bool    m_WFail;  // a deferred write failed; all further writes fail
+
+      void     InitBuffering() const;
+      void     FreeBuffers() const;
+      Result_t FlushWriteBuffer() const;
+      void     DropReadBuffer() const;
+      Result_t BufferedWrite(const byte_t*, ui32_t) const;
+#endif
   };
 
   //

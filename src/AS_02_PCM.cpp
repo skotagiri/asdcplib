@@ -488,7 +488,7 @@ AS_02::PCM::MXFWriter::h__Writer::Finalize()
   if ( KM_SUCCESS(result) )
     {
       m_WaveAudioDescriptor->ContainerDuration = m_IndexWriter.m_Duration = m_FramesWritten;
-      WriteAS02Footer();
+      result = WriteAS02Footer();
     }
 
   return result;
