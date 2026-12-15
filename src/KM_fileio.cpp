@@ -725,6 +725,8 @@ Kumu::FileReader::Size() const
 #else
   fstat_t info;
 
+  FlushWriteBuffer();
+
   if ( KM_SUCCESS(do_fstat(m_Handle, &info)) )
     {
       if ( info.st_mode & ( S_IFREG|S_IFLNK ) )
@@ -766,11 +768,22 @@ Kumu::FileReader::FileReader()
 {
   m_Handle = INVALID_HANDLE_VALUE;
   assert(sizeof(off_t) <= sizeof(int64_t));
+#ifndef KM_WIN32
+  m_BufSize = 0;
+  m_RBuf = 0;
+  m_RPos = m_RLen = 0;
+  m_WBuf = 0;
+  m_WLen = 0;
+  m_WFail = false;
+#endif
 }
 
 Kumu::FileReader::~FileReader()
 {
   Kumu::FileReader::Close();
+#ifndef KM_WIN32
+  FreeBuffers();
+#endif
 }
 
 #ifdef KM_WIN32
@@ -1074,15 +1087,171 @@ Kumu::FileWriter::Write(const byte_t* buf, ui32_t buf_len, ui32_t* bytes_written
 #else // KM_WIN32
 //------------------------------------------------------------------------------------------
 // POSIX
+//
+// Reads and writes on regular files are buffered (default 1 MiB, override with the
+// KM_FILEIO_BUFSIZE environment variable, in bytes; 0 disables buffering). Pending writes
+// are flushed before any seek, size query, read, or close; unread read-ahead data is
+// discarded (and the kernel file offset rewound) before any seek, write, or tell.
+
+#define KM_FILEIO_DEFAULT_BUFSIZE (1024 * 1024)
+#define KM_FILEIO_MAX_BUFSIZE     (64 * 1024 * 1024)
+
+static ui32_t
+km_fileio_bufsize()
+{
+  static bool  init = false;
+  static ui32_t size = KM_FILEIO_DEFAULT_BUFSIZE;
+
+  if ( ! init )
+    {
+      const char* env = getenv("KM_FILEIO_BUFSIZE");
+
+      if ( env != 0 && *env != 0 )
+        {
+          long v = atol(env);
+          if ( v < 0 ) v = 0;
+          if ( v > KM_FILEIO_MAX_BUFSIZE ) v = KM_FILEIO_MAX_BUFSIZE;
+          size = (ui32_t)v;
+        }
+
+      init = true;
+    }
+
+  return size;
+}
 
 //
+void
+Kumu::FileReader::InitBuffering() const
+{
+  m_BufSize = 0;
+  m_RPos = m_RLen = 0;
+  m_WLen = 0;
+  m_WFail = false;
 
+  fstat_t info;
+
+  if ( KM_SUCCESS(do_fstat(m_Handle, &info)) && S_ISREG(info.st_mode) )
+    m_BufSize = km_fileio_bufsize();
+}
+
+//
+void
+Kumu::FileReader::FreeBuffers() const
+{
+  delete[] m_RBuf;
+  delete[] m_WBuf;
+  m_RBuf = m_WBuf = 0;
+  m_RPos = m_RLen = m_WLen = 0;
+}
+
+//
+Kumu::Result_t
+Kumu::FileReader::FlushWriteBuffer() const
+{
+  if ( m_WLen == 0 )
+    return RESULT_OK;
+
+  const byte_t* p = m_WBuf;
+  ui32_t left = m_WLen;
+  m_WLen = 0;
+
+  while ( left > 0 )
+    {
+      ssize_t n = write(m_Handle, p, left);
+
+      if ( n < 0 )
+        {
+          if ( errno == EINTR )
+            continue;
+
+          DefaultLogSink().Error("Error writing file %s: %s\n", m_Filename.c_str(), strerror(errno));
+          m_WFail = true;
+          return RESULT_WRITEFAIL;
+        }
+
+      p += n;
+      left -= (ui32_t)n;
+    }
+
+  return RESULT_OK;
+}
+
+//
+void
+Kumu::FileReader::DropReadBuffer() const
+{
+  if ( m_RLen > m_RPos )
+    lseek(m_Handle, -(off_t)(m_RLen - m_RPos), SEEK_CUR);
+
+  m_RPos = m_RLen = 0;
+}
+
+//
+Kumu::Result_t
+Kumu::FileReader::BufferedWrite(const byte_t* buf, ui32_t buf_len) const
+{
+  if ( m_WFail )
+    return RESULT_WRITEFAIL;
+
+  DropReadBuffer();
+
+  if ( buf_len >= m_BufSize )
+    {
+      // large write: flush what is pending, then write straight through
+      Result_t result = FlushWriteBuffer();
+
+      if ( KM_FAILURE(result) )
+        return result;
+
+      while ( buf_len > 0 )
+        {
+          ssize_t n = write(m_Handle, buf, buf_len);
+
+          if ( n < 0 )
+            {
+              if ( errno == EINTR )
+                continue;
+
+              m_WFail = true;
+              return RESULT_WRITEFAIL;
+            }
+
+          buf += n;
+          buf_len -= (ui32_t)n;
+        }
+
+      return RESULT_OK;
+    }
+
+  if ( m_WLen + buf_len > m_BufSize )
+    {
+      Result_t result = FlushWriteBuffer();
+
+      if ( KM_FAILURE(result) )
+        return result;
+    }
+
+  if ( m_WBuf == 0 )
+    m_WBuf = new byte_t[m_BufSize];
+
+  memcpy(m_WBuf + m_WLen, buf, buf_len);
+  m_WLen += buf_len;
+  return RESULT_OK;
+}
+
+//
 Kumu::Result_t
 Kumu::FileReader::OpenRead(const std::string& filename) const
 {
   const_cast<FileReader*>(this)->m_Filename = filename;
   const_cast<FileReader*>(this)->m_Handle = open(filename.c_str(), O_RDONLY, 0);
-  return ( m_Handle == -1L ) ? RESULT_FILEOPEN : RESULT_OK;
+
+  if ( m_Handle == -1L )
+    return RESULT_FILEOPEN;
+
+  InitBuffering();
+  return RESULT_OK;
 }
 
 //
@@ -1092,9 +1261,17 @@ Kumu::FileReader::Close() const
   if ( m_Handle == -1L )
     return RESULT_FILEOPEN;
 
+  Result_t result = FlushWriteBuffer();
+
+  if ( m_WFail )
+    result = RESULT_WRITEFAIL;
+
+  FreeBuffers();
+  m_BufSize = 0;
+  m_WFail = false;
   close(m_Handle);
   const_cast<FileReader*>(this)->m_Handle = -1L;
-  return RESULT_OK;
+  return result;
 }
 
 //
@@ -1103,6 +1280,18 @@ Kumu::FileReader::Seek(Kumu::fpos_t position, SeekPos_t whence) const
 {
   if ( m_Handle == -1L )
     return RESULT_FILEOPEN;
+
+  if ( m_BufSize != 0 )
+    {
+      if ( KM_FAILURE(FlushWriteBuffer()) )
+        return RESULT_BADSEEK;
+
+      // the kernel offset is ahead of the logical position by the unread read-ahead
+      if ( whence == SEEK_CUR )
+        position -= (Kumu::fpos_t)(m_RLen - m_RPos);
+
+      m_RPos = m_RLen = 0;
+    }
 
   if ( lseek(m_Handle, position, whence) == -1L )
     return RESULT_BADSEEK;
@@ -1124,7 +1313,8 @@ Kumu::FileReader::Tell(Kumu::fpos_t* pos) const
   if (  (tmp_pos = lseek(m_Handle, 0, SEEK_CUR)) == -1 )
     return RESULT_READFAIL;
 
-  *pos = tmp_pos;
+  // logical position = kernel offset - unread read-ahead + pending writes
+  *pos = tmp_pos - (Kumu::fpos_t)(m_RLen - m_RPos) + (Kumu::fpos_t)m_WLen;
   return RESULT_OK;
 }
 
@@ -1144,11 +1334,75 @@ Kumu::FileReader::Read(byte_t* buf, ui32_t buf_len, ui32_t* read_count) const
   if ( m_Handle == -1L )
     return RESULT_FILEOPEN;
 
-  if ( (tmp_count = read(m_Handle, buf, buf_len)) == -1L )
+  if ( m_BufSize == 0 )
+    {
+      if ( (tmp_count = read(m_Handle, buf, buf_len)) == -1L )
+        return RESULT_READFAIL;
+
+      *read_count = tmp_count;
+      return (tmp_count == 0 ? RESULT_ENDOFFILE : RESULT_OK);
+    }
+
+  if ( KM_FAILURE(FlushWriteBuffer()) )
     return RESULT_READFAIL;
 
-  *read_count = tmp_count;
-  return (tmp_count == 0 ? RESULT_ENDOFFILE : RESULT_OK);
+  // Fill the request completely unless EOF is hit, like read(2) on a regular file.
+  ui32_t got = 0;
+
+  while ( got < buf_len )
+    {
+      if ( m_RPos < m_RLen )
+        {
+          ui32_t n = m_RLen - m_RPos;
+          if ( n > buf_len - got ) n = buf_len - got;
+          memcpy(buf + got, m_RBuf + m_RPos, n);
+          m_RPos += n;
+          got += n;
+          continue;
+        }
+
+      ssize_t n;
+      ui32_t  want = buf_len - got;
+
+      if ( want >= m_BufSize )
+        {
+          // large read: bypass the buffer
+          n = read(m_Handle, buf + got, want);
+        }
+      else
+        {
+          if ( m_RBuf == 0 )
+            m_RBuf = new byte_t[m_BufSize];
+
+          n = read(m_Handle, m_RBuf, m_BufSize);
+
+          if ( n > 0 )
+            {
+              m_RPos = 0;
+              m_RLen = (ui32_t)n;
+              continue;
+            }
+        }
+
+      if ( n < 0 )
+        {
+          if ( errno == EINTR )
+            continue;
+
+          if ( got == 0 )
+            return RESULT_READFAIL;
+
+          break;
+        }
+
+      if ( n == 0 )
+        break;
+
+      got += (ui32_t)n;
+    }
+
+  *read_count = got;
+  return (got == 0 ? RESULT_ENDOFFILE : RESULT_OK);
 }
 
 //------------------------------------------------------------------------------------------
@@ -1167,6 +1421,7 @@ Kumu::FileWriter::OpenWrite(const std::string& filename)
       return RESULT_FILEOPEN;
     }
 
+  InitBuffering();
   m_IOVec = new h__iovec;
   return RESULT_OK;
 }
@@ -1184,6 +1439,7 @@ Kumu::FileWriter::OpenModify(const std::string& filename)
       return RESULT_FILEOPEN;
     }
 
+  InitBuffering();
   m_IOVec = new h__iovec;
   return RESULT_OK;
 }
@@ -1205,6 +1461,21 @@ Kumu::FileWriter::Writev(ui32_t* bytes_written)
   int total_size = 0;
   for ( int i = 0; i < iov->m_Count; i++ )
     total_size += iov->m_iovec[i].iov_len;
+
+  if ( m_BufSize != 0 )
+    {
+      for ( int i = 0; i < iov->m_Count; i++ )
+        {
+          Result_t result = BufferedWrite((const byte_t*)iov->m_iovec[i].iov_base, iov->m_iovec[i].iov_len);
+
+          if ( KM_FAILURE(result) )
+            return result;
+        }
+
+      iov->m_Count = 0;
+      *bytes_written = total_size;
+      return RESULT_OK;
+    }
 
   int write_size = writev(m_Handle, iov->m_iovec, iov->m_Count);
   
@@ -1228,6 +1499,17 @@ Kumu::FileWriter::Write(const byte_t* buf, ui32_t buf_len, ui32_t* bytes_written
 
   if ( m_Handle == -1L )
     return RESULT_STATE;
+
+  if ( m_BufSize != 0 )
+    {
+      Result_t result = BufferedWrite(buf, buf_len);
+
+      if ( KM_FAILURE(result) )
+        return result;
+
+      *bytes_written = buf_len;
+      return RESULT_OK;
+    }
 
   int write_size = write(m_Handle, buf, buf_len);
 
